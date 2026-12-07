@@ -1,0 +1,88 @@
+---
+title: "Methylation Homework - Part 1: Naive Differential Methylation"
+author: "Hodan"
+date: "2026-11-24"
+output: html_document
+---
+
+AI helped me come up with the code.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = normalizePath("/home1/hodanome/490_cluster/analysis_data/"))
+```
+
+```{r libraries, message=FALSE}
+library(limma)
+library(ggplot2)
+```
+
+# Load data
+
+
+
+```{r load}
+methylation_clinical <- read.csv("brca_methylation_clinical.csv", row.names = 1)
+betas     <- read.csv("brca_methylation_betas.csv", row.names = 1)
+cpg_sites <- read.csv("brca_cpg_sites.csv", row.names = 1)
+
+# clinical rows and beta columns must be in the same order (matched by position)
+stopifnot(nrow(methylation_clinical) == ncol(betas))
+```
+
+# (1) Naive Differential Methylation: Metastatic vs Non-Metastatic
+
+```{r groups}
+table(methylation_clinical$definition, useNA = "ifany")  # group sizes before subsetting
+
+# keep only Metastatic and Primary solid Tumor (same mask on clinical rows AND beta columns)
+group_mask <- methylation_clinical$definition %in% c("Metastatic", "Primary solid Tumor")
+methylation_clinical <- methylation_clinical[group_mask, ]
+betas_clean <- betas[, group_mask]
+
+# comparison group = metastatic (TRUE), base group = primary solid tumor (FALSE)
+methylation_clinical$metastatic <- methylation_clinical$definition == "Metastatic"
+table(methylation_clinical$metastatic)
+```
+
+```{r model}
+# M-values and limma model (same approach as the demo)
+mval <- t(apply(betas_clean, 1, function(x) log2(x / (1 - x))))
+
+design <- model.matrix(~ metastatic, data = methylation_clinical)
+fit  <- lmFit(mval, design)
+fit2 <- eBayes(fit)
+```
+
+```{r volcano}
+# foldchange > 0 = more methylated in metastatic; foldchange < 0 = less methylated in metastatic
+dat <- data.frame(foldchange = fit[["coefficients"]][, 2],
+                  logPvalue  = -log10(p.adjust(fit2[["p.value"]][, 2], method = "BY")),
+                  geneName   = cpg_sites$gene)
+
+dat$status <- "Not significant"
+dat$status[dat$foldchange >  1 & dat$logPvalue > 2] <- "Hypermethylated in metastatic"
+dat$status[dat$foldchange < -1 & dat$logPvalue > 2] <- "Hypomethylated in metastatic"
+
+ggplot(data = dat, aes(x = foldchange, y = logPvalue, color = status)) +
+  geom_point(alpha = .2, size = 0.6) +
+  scale_color_manual(values = c("Hypermethylated in metastatic" = "red",
+                                "Hypomethylated in metastatic"  = "blue",
+                                "Not significant"               = "grey")) +
+  geom_vline(xintercept =  1, colour = "#990000", linetype = "dashed") +
+  geom_vline(xintercept = -1, colour = "#990000", linetype = "dashed") +
+  geom_hline(yintercept =  2, colour = "#990000", linetype = "dashed") +
+  xlab("Fold Change (M-value difference, metastatic vs primary)") +
+  ylab("-log10 adjusted p value") +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+table(dat$status)
+
+# Save for Part 2
+write.csv(dat, "methylation_results_metastatic.csv")
+```
+
+# Interpretation (3-4 sentences, in your own words)
+
+From about 178,300 tested CpGs, only 110 passed the cutoff filters (|fold change| > 1 and -log10 adjusted p > 2). 104 of these were hypomethylated and 6 were hypermethylated in the metastatic tumor samples, as compared to the primary tumor samples. Therefore, within this study group, only a small number of CpGs have differences in methylation between groups. This small number of CpGs are candidates for further study. Changes in methylation may not necessarily be due to metastasis in this cohort since this simple model does not take into account tumor purity, tumor subtype, age or location of metastasis. With only 5 metastatic tumors, compared to 793 primary tumors, outliers can drive the result, and conservative multiple testing correction may be masking the real differences. Therefore, results may not be generalizable.

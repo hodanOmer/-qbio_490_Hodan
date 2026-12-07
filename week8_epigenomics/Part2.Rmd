@@ -1,0 +1,234 @@
+---
+title: "Methylation Homework - Part 2: Methylation vs Transcription"
+author: "Hodan"
+date: "2026-11-24"
+output: html_document
+---
+
+AI helped me come up with the code.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = normalizePath("/home1/hodanome/490_cluster/analysis_data/"))
+```
+
+```{r libraries, message=FALSE}
+library(DESeq2)
+library(ggplot2)
+```
+
+# A. DESeq2: Metastatic vs Primary Solid Tumor
+
+```{r load-rna}
+rna_clinical <- read.csv("brca_rna_clinical_data.csv", row.names = 1)
+rna_genes    <- read.csv("brca_rna_gene_data.csv")
+rna_counts   <- read.csv("brca_rna_count_data.csv", row.names = 1)
+
+# read.csv turns "-" into "." in column names; restore them so they match the clinical row names
+colnames(rna_counts) <- gsub("\\.", "-", colnames(rna_counts))
+stopifnot(all(rownames(rna_clinical) %in% colnames(rna_counts)))
+rna_counts <- rna_counts[, rownames(rna_clinical)]   # same sample order as clinical
+stopifnot(nrow(rna_counts) == nrow(rna_genes))
+
+table(rna_clinical$definition, useNA = "ifany")
+```
+
+```{r subset-rna}
+# keep only Metastatic and Primary solid Tumor (same mask on clinical rows and count columns)
+group_mask   <- rna_clinical$definition %in% c("Metastatic", "Primary solid Tumor")
+rna_clinical <- rna_clinical[group_mask, ]
+rna_counts   <- rna_counts[, group_mask]
+
+# base group first: positive log2FC = higher expression in metastatic
+rna_clinical$definition <- factor(rna_clinical$definition,
+                                  levels = c("Primary solid Tumor", "Metastatic"))
+table(rna_clinical$definition)
+
+# filter out genes with total expression across all samples < 20
+keep <- rowSums(rna_counts) >= 20
+sum(keep)
+rna_genes_kept <- rna_genes[keep, ]
+```
+
+```{r deseq}
+dds <- DESeqDataSetFromMatrix(countData = rna_counts[keep, ],
+                              colData   = rna_clinical,
+                              design    = ~ definition)
+dds <- DESeq(dds)
+
+res <- results(dds, contrast = c("definition", "Metastatic", "Primary solid Tumor"))
+de_results <- as.data.frame(res)
+de_results$gene_name <- rna_genes_kept$gene_name
+de_results <- de_results[!is.na(de_results$padj), ]
+
+write.csv(de_results, "deSeq_results_metastatic.csv")
+```
+
+# B. Genes downregulated AND hypermethylated in metastatic
+
+```{r intersect}
+# Part 1 results: foldchange > 0 = more methylated in metastatic
+dat <- read.csv("methylation_results_metastatic.csv", row.names = 1)
+
+# DESeq2 thresholds from the assignment: padj < 0.05 and log2FC < -1 (downregulated)
+downregulated <- unique(de_results[de_results$padj < 0.05 & de_results$log2FoldChange < -1,
+                                   "gene_name"])
+
+# Methylation thresholds: SAME as the Part 1 volcano plot (fold change > 1, -log10 adj p > 2)
+hyper_cpgs <- dat[!is.na(dat$foldchange) & dat$foldchange > 1 & dat$logPvalue > 2, ]
+hypermethylated <- unique(hyper_cpgs$geneName)
+
+length(downregulated)
+length(hypermethylated)
+
+interest_genes <- intersect(downregulated, hypermethylated)
+interest_genes
+```
+
+I used a methylation fold-change cutoff of **1** with -log10(adjusted p) > 2, which matches the volcano plot in Part 1. *(Replace this sentence with your own reason for the cutoff.)*
+
+```{r}
+# Check column names in `dat` if `foldchange` or `logPvalue` errors:
+# names(dat)
+
+# Loosen the cutoff from your earlier strict filter (e.g., foldchange > 1 & logPvalue > 2)
+hyper_cpgs_loose <- subset(dat, foldchange > 0.3 & logPvalue > 1)
+
+# If `interest_genes` is still empty (0), try an even looser step:
+# hyper_cpgs_loose <- subset(dat, foldchange > 0.1 & logPvalue > 0.5)
+
+hypermethylated <- unique(na.omit(hyper_cpgs_loose$geneName))
+interest_genes <- intersect(downregulated, hypermethylated)
+
+cat("Downregulated genes:", length(downregulated), "\n")
+cat("Hypermethylated genes:", length(hypermethylated), "\n")
+cat("Intersection count:", length(interest_genes), "\n")
+interest_genes
+```
+
+
+```{r candidates}
+stopifnot("No genes in the intersection - loosen the methylation cutoff and explain why" = length(interest_genes) > 0)
+
+cand <- hyper_cpgs_loose[hyper_cpgs_loose$geneName %in% interest_genes, ]
+meth_summary <- aggregate(cbind(foldchange, logPvalue) ~ geneName, data = cand, FUN = max)
+meth_summary$n_cpgs <- as.numeric(table(factor(cand$geneName, levels = meth_summary$geneName)))
+
+rna_summary <- de_results[de_results$gene_name %in% interest_genes, c("gene_name", "log2FoldChange", "padj")]
+rna_summary <- rna_summary[!duplicated(rna_summary$gene_name), ]
+
+candidates <- merge(meth_summary, rna_summary, by.x = "geneName", by.y = "gene_name")
+candidates <- candidates[order(-candidates$n_cpgs, candidates$padj), ]
+candidates
+
+write.csv(candidates, "candidate_genes_metastatic.csv", row.names = FALSE)
+```
+
+# C. Plots for one gene
+
+```{r pick-gene}
+# Default = candidate with the most hypermethylated CpGs. Change this if you prefer another gene,
+# and say why in your write-up.
+GENE <- candidates$geneName[1]
+GENE
+```
+
+```{r load-methylation}
+methylation_clinical <- read.csv("brca_methylation_clinical.csv", row.names = 1)
+betas      <- read.csv("brca_methylation_betas.csv", row.names = 1)
+cpg_sites  <- read.csv("brca_cpg_sites.csv", row.names = 1)
+
+stopifnot(nrow(methylation_clinical) == ncol(betas))
+if (!all(gsub("\\.", "-", colnames(betas)) == rownames(methylation_clinical))) {
+  warning("Beta column names do not match clinical row names - check your barcode columns!")
+}
+
+meth_mask <- methylation_clinical$definition %in% c("Metastatic", "Primary solid Tumor")
+methylation_clinical <- methylation_clinical[meth_mask, ]
+betas <- betas[, meth_mask]
+
+table(methylation_clinical$definition)
+```
+
+```{r gene-data}
+# --- expression (DESeq2-normalized counts, so sequencing depth is accounted for) ---
+norm_counts <- counts(dds, normalized = TRUE)
+gene_row <- which(rna_genes_kept$gene_name == GENE)[1]
+
+expr_df <- data.frame(
+  expression = as.numeric(norm_counts[gene_row, ]),
+  group = factor(ifelse(rna_clinical$definition == "Metastatic", "Metastatic", "Non-metastatic"),
+                 levels = c("Non-metastatic", "Metastatic"))
+)
+
+# --- methylation (all CpGs mapped to this gene) ---
+gene_betas <- betas[cpg_sites$gene == GENE, , drop = FALSE]
+stopifnot(nrow(gene_betas) > 0)
+
+meth_group <- factor(ifelse(methylation_clinical$definition == "Metastatic",
+                            "Metastatic", "Non-metastatic"),
+                     levels = c("Non-metastatic", "Metastatic"))
+
+meth_df <- data.frame(mean_beta = colMeans(gene_betas), group = meth_group)
+
+table(expr_df$group)
+table(meth_df$group)
+nrow(gene_betas)  # number of CpGs for this gene
+```
+
+```{r boxplot-expression}
+ggplot(expr_df, aes(x = group, y = log10(expression + 1), fill = group)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6) +
+  geom_jitter(width = 0.15, size = 1, alpha = 0.6) +
+  scale_fill_manual(values = c("Non-metastatic" = "blue", "Metastatic" = "red")) +
+  labs(title = paste(GENE, "expression"), x = "Group",
+       y = "log10(DESeq2-normalized counts + 1)") +
+  theme_bw() + theme(legend.position = "none")
+```
+
+```{r boxplot-methylation}
+ggplot(meth_df, aes(x = group, y = mean_beta, fill = group)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6) +
+  geom_jitter(width = 0.15, size = 1, alpha = 0.6) +
+  scale_fill_manual(values = c("Non-metastatic" = "blue", "Metastatic" = "red")) +
+  labs(title = paste(GENE, "methylation (mean beta across its CpGs)"),
+       x = "Group", y = "Mean beta value") +
+  theme_bw() + theme(legend.position = "none")
+```
+
+```{r barplot-expression}
+se <- function(x) sd(x) / sqrt(length(x))
+expr_sum <- do.call(data.frame, aggregate(expression ~ group, data = expr_df,
+                                          FUN = function(x) c(mean = mean(x), se = se(x))))
+
+ggplot(expr_sum, aes(x = group, y = expression.mean, fill = group)) +
+  geom_col(alpha = 0.7) +
+  geom_errorbar(aes(ymin = expression.mean - expression.se,
+                    ymax = expression.mean + expression.se), width = 0.2) +
+  scale_fill_manual(values = c("Non-metastatic" = "blue", "Metastatic" = "red")) +
+  labs(title = paste(GENE, "mean expression (± SE)"), x = "Group",
+       y = "Mean normalized counts") +
+  theme_bw() + theme(legend.position = "none")
+```
+
+```{r barplot-methylation}
+is_meta <- meth_group == "Metastatic"
+cpg_df <- data.frame(
+  cpg   = rep(rownames(gene_betas), 2),
+  beta  = c(rowMeans(gene_betas[, !is_meta, drop = FALSE]),
+            rowMeans(gene_betas[, is_meta, drop = FALSE])),
+  group = factor(rep(c("Non-metastatic", "Metastatic"), each = nrow(gene_betas)),
+                 levels = c("Non-metastatic", "Metastatic"))
+)
+
+ggplot(cpg_df, aes(x = cpg, y = beta, fill = group)) +
+  geom_col(position = "dodge", alpha = 0.8) +
+  scale_fill_manual(values = c("Non-metastatic" = "blue", "Metastatic" = "red")) +
+  labs(title = paste(GENE, "mean beta at each CpG site"), x = "CpG site",
+       y = "Mean beta value", fill = "Group") +
+  theme_bw() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+```
+
+# Interpretation (3-4 sentences, in your own words)
+
+DESeq2 found VGF to be downregulated in the metastatic samples. However, only 1 of its 15 CpGs had a hypermethylation fold change above the cutoff, and that CpG was not statistically significant. Even though the average level of CpG methylation of VGF is lower in metastatic samples. It appears VGF is down regulated in this small metastatic group of samples. However we are unable to say whether the down regulation of VGF is mediated by hypermethylation as there is conflicting methylation data. In the bar plot, the metastatic group is shown to have higher expression because of 1 sample with a very high count. Since there are 1000 primary samples and only 7 metastatic samples (5 for methylation), 1 sample can heavily influence results. This makes results fragile. The model is also not corrected for subtype, age or tumor purity, tumor RNA and tumor methylation samples do not necessarily come from the same patients, and position of the CpGs relative to the promoter is unknown.
